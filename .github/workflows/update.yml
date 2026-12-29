@@ -1,0 +1,59 @@
+name: Refresh Apple movie charts
+on:
+  push:
+    paths: ['.github/workflows/update.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */4 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: apple-charts
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Fetch and validate Apple charts
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, datetime
+          from urllib.parse import urlparse
+          os.makedirs('charts', exist_ok=True)
+          failures = []
+          for country in ('us', 'nl', 'de'):
+              try:
+                  url = f'https://itunes.apple.com/{country}/rss/topmovies/limit=15/json'
+                  with urllib.request.urlopen(url, timeout=30) as response:
+                      if response.status != 200: raise ValueError('bad status')
+                      raw = response.read(1500001)
+                  if len(raw) > 1500000: raise ValueError('response too large')
+                  entries = json.loads(raw)['feed']['entry']
+                  if not isinstance(entries, list) or len(entries) != 15: raise ValueError('expected 15 entries')
+                  clean = []
+                  for e in entries:
+                      title = e['im:name']['label']
+                      link = e['id']['label']
+                      host = urlparse(link).hostname
+                      if not isinstance(title, str) or not title or urlparse(link).scheme != 'https' or host not in ('itunes.apple.com', 'tv.apple.com'): raise ValueError('invalid entry')
+                      clean.append({k: e[k] for k in ('im:name','id','link','im:image','category','im:releaseDate') if k in e})
+                  data = {'retrieved': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'country': country, 'feed': {'entry': clean}}
+                  with open(f'charts/{country}.json', 'w', encoding='utf-8') as f: json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
+                  print(country.upper(), 'validated', len(clean), 'entries:', clean[0]['im:name']['label'])
+              except Exception as exc:
+                  failures.append(country)
+                  print(country.upper(), 'failed:', type(exc).__name__, str(exc))
+          with open('/tmp/apple-chart-failures', 'w') as f: f.write(','.join(failures))
+          PY
+      - name: Publish successful snapshots
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add charts/
+          if ! git diff --cached --quiet; then
+            git commit -m 'Refresh Apple movie charts'
+            git push
+          fi
+          test ! -s /tmp/apple-chart-failures
